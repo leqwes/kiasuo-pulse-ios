@@ -60,7 +60,7 @@ struct SettingsSheetView: View {
 
                             HStack(spacing: 8) {
                                 Circle()
-                                    .fill(store.isTokenExpiredLocally || store.authExpired ? PulseTheme.red : PulseTheme.emerald)
+                                    .fill(store.authExpired || store.bearerToken.isEmpty ? PulseTheme.red : (store.isSilentRefreshing ? PulseTheme.amber : PulseTheme.emerald))
                                     .frame(width: 8, height: 8)
                                 Text(store.tokenStatusText)
                                     .font(.system(size: 13, weight: .medium))

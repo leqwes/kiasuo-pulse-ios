@@ -69,7 +69,7 @@ struct LiquidGlassModifier: ViewModifier {
                         .strokeBorder(borderColor, lineWidth: 1)
                 }
             )
-            .shadow(color: (glowColor ?? Color.black).opacity(glowColor == nil ? 0.45 : 0.24), radius: glowColor == nil ? 16 : 18, y: glowColor == nil ? 8 : 0)
+            .shadow(color: (glowColor ?? .clear).opacity(glowColor == nil ? 0 : 0.22), radius: glowColor == nil ? 0 : 12, y: 0)
     }
 }
 
@@ -108,7 +108,6 @@ extension View {
                         )
                     )
             )
-            .shadow(color: Color.white.opacity(0.12), radius: 14, y: 6)
     }
 }
 

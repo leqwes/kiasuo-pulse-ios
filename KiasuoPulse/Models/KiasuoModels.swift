@@ -10,6 +10,7 @@ struct GradeItem: Identifiable, Codable, Hashable {
     let comment: String
     let updatedAt: String
     var isNew: Bool
+    var isRecentWeek: Bool = false
 
     var id: String { uid }
 
@@ -27,13 +28,15 @@ struct GradeItem: Identifiable, Codable, Hashable {
         return u == "Н" || u == "H"
     }
 
-    func isFresh(relativeTo now: Date) -> Bool {
-        if isNew { return true }
+    static func computeIsRecentWeek(dateStr: String, relativeTo now: Date) -> Bool {
         guard dateStr.count >= 10 else { return false }
-        let df = Self.isoDayFormatter
-        guard let d = df.date(from: String(dateStr.prefix(10))) else { return false }
+        guard let d = Self.isoDayFormatter.date(from: String(dateStr.prefix(10))) else { return false }
         let diffDays = now.timeIntervalSince(d) / 86400.0
         return diffDays >= -1.0 && diffDays <= 7.0
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case uid, subject, value, numericValue, weight, dateStr, comment, updatedAt, isNew
     }
 
     private static let isoDayFormatter: DateFormatter = {

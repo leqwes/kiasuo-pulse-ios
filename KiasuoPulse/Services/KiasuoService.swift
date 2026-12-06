@@ -40,8 +40,11 @@ final class KiasuoStore: ObservableObject {
     @Published var notificationsAllowed: Bool = false
     @Published var showLoginSheet: Bool = false
     @Published var loginSheetMode: LoginSheetMode = .auth
+    @Published var isSilentRefreshing: Bool = false
     @Published var silentRefreshTrigger: Int = 0
     @Published var isLiveActivityRunning: Bool = false
+
+    private var silentRefreshTimeoutTask: Task<Void, Never>? = nil
 
     enum LoginSheetMode {
         case auth
@@ -283,17 +286,33 @@ final class KiasuoStore: ObservableObject {
         guard !cleanedToken(bearerToken).isEmpty else {
             return "Не выполнен вход через Госуслуги"
         }
+        if isSilentRefreshing {
+            return "Обновляем сессию..."
+        }
         if authExpired {
-            return "Сессия истекла — нажми «Войти»"
+            return "Требуется повторный вход через Госуслуги"
         }
-        if let exp = tokenExpiryDate {
-            let mins = Int(exp.timeIntervalSinceNow / 60)
-            if mins <= 0 {
-                return "Токен истёк — требуется обновление"
+        return "Аккаунт подключён · автообновление активно"
+    }
+
+    func triggerSilentRefresh() {
+        guard !isSilentRefreshing else { return }
+        isSilentRefreshing = true
+        silentRefreshTrigger += 1
+        silentRefreshTimeoutTask?.cancel()
+        silentRefreshTimeoutTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            if self.isSilentRefreshing {
+                self.isSilentRefreshing = false
             }
-            return "Токен активен · ещё ~\(mins) мин"
         }
-        return "Токен сохранён"
+    }
+
+    func finishSilentRefresh(withNewToken token: String) {
+        silentRefreshTimeoutTask?.cancel()
+        isSilentRefreshing = false
+        saveCredentials(token: token)
+        Task { await syncAll(notifyNew: true, allowSilentRefresh: false) }
     }
 
     var isTokenExpiredLocally: Bool {
@@ -449,7 +468,7 @@ final class KiasuoStore: ObservableObject {
         }
 
         if isTokenExpiredLocally && allowSilentRefresh {
-            silentRefreshTrigger += 1
+            triggerSilentRefresh()
         }
 
         isSyncing = true
@@ -459,7 +478,7 @@ final class KiasuoStore: ObservableObject {
             // 1. Auto-discover student profile & class from /diary/api/user
             let userOk = await syncUserProfile()
             if !userOk && authExpired {
-                if allowSilentRefresh { silentRefreshTrigger += 1 }
+                if allowSilentRefresh { triggerSilentRefresh() }
                 return false
             }
 
@@ -478,8 +497,8 @@ final class KiasuoStore: ObservableObject {
                 if let http = marksResp as? HTTPURLResponse {
                     if http.statusCode == 401 || http.statusCode == 403 {
                         authExpired = true
-                        statusMessage = "Сессия истекла (HTTP \(http.statusCode)) — обнови вход"
-                        if allowSilentRefresh { silentRefreshTrigger += 1 }
+                        statusMessage = "Обновляем сессию..."
+                        if allowSilentRefresh { triggerSilentRefresh() }
                         return false
                     }
                     if (200...299).contains(http.statusCode),
@@ -807,11 +826,13 @@ final class KiasuoStore: ObservableObject {
     }
 
     private func rebuildSubjects() {
+        let now = Date()
         let numericAll = grades.compactMap { $0.numericValue }
         overallAverage = numericAll.isEmpty ? nil : (numericAll.reduce(0, +) / Double(numericAll.count))
 
         var grouped: [String: [GradeItem]] = [:]
-        for g in grades {
+        for var g in grades {
+            g.isRecentWeek = GradeItem.computeIsRecentWeek(dateStr: g.dateStr, relativeTo: now)
             grouped[g.subject, default: []].append(g)
         }
 

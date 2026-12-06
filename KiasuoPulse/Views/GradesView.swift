@@ -21,7 +21,6 @@ private struct AttestatRow: Identifiable {
 
 struct GradesView: View {
     @ObservedObject var store: KiasuoStore
-    let now: Date
     @State private var selectedMark: GradeItem? = nil
 
     private let columns = [
@@ -132,7 +131,7 @@ struct GradesView: View {
                     .padding(24)
                     .liquidGlass(cornerRadius: 24)
                 } else {
-                    VStack(spacing: 12) {
+                    LazyVStack(spacing: 12) {
                         ForEach(store.subjects) { subj in
                             VStack(alignment: .leading, spacing: 12) {
                                 HStack(alignment: .center, spacing: 8) {
@@ -164,7 +163,7 @@ struct GradesView: View {
 
                                 LazyVGrid(columns: columns, alignment: .leading, spacing: 10) {
                                     ForEach(subj.marks) { m in
-                                        let fresh = m.isFresh(relativeTo: now)
+                                        let fresh = m.isNew || m.isRecentWeek
                                         Button {
                                             selectedMark = m
                                         } label: {
@@ -183,15 +182,9 @@ struct GradesView: View {
                                                                 .strokeBorder(
                                                                     m.isNew
                                                                         ? PulseTheme.red
-                                                                        : (fresh ? Color.white.opacity(0.55) : PulseTheme.markBorder(m.value)),
-                                                                    lineWidth: m.isNew ? 2 : 1
+                                                                        : (fresh ? Color.white.opacity(0.65) : PulseTheme.markBorder(m.value)),
+                                                                    lineWidth: m.isNew ? 2 : (fresh ? 1.5 : 1)
                                                                 )
-                                                        )
-                                                        .shadow(
-                                                            color: m.isNew
-                                                                ? PulseTheme.red.opacity(0.65)
-                                                                : (fresh ? Color.white.opacity(0.25) : .clear),
-                                                            radius: m.isNew ? 8 : 5
                                                         )
 
                                                     if m.isNew || fresh {
