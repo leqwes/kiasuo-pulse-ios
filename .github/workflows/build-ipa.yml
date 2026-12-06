@@ -1,0 +1,85 @@
+name: Build iOS IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build Full IPA (with Dynamic Island · 2 App IDs)
+        run: |
+          mkdir -p Generated
+          xcodegen generate --spec project.yml
+          xcodebuild build \
+            -project KiasuoPulse.xcodeproj \
+            -scheme KiasuoPulse \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build-full \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+          mkdir -p out/full/Payload
+          cp -R build-full/Build/Products/Release-iphoneos/KiasuoPulse.app out/full/Payload/
+          (cd out/full && zip -qr ../KiasuoPulse-DynamicIsland.ipa Payload)
+
+      - name: Build Lite IPA (1 App ID · without Widget Extension)
+        run: |
+          rm -rf KiasuoPulse.xcodeproj Generated
+          mkdir -p Generated
+          xcodegen generate --spec project-lite.yml
+          xcodebuild build \
+            -project KiasuoPulse.xcodeproj \
+            -scheme KiasuoPulse \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build-lite \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+          mkdir -p out/lite/Payload
+          cp -R build-lite/Build/Products/Release-iphoneos/KiasuoPulse.app out/lite/Payload/
+          (cd out/lite && zip -qr ../KiasuoPulse-Lite.ipa Payload)
+
+      - name: Upload KiasuoPulse-DynamicIsland.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: KiasuoPulse-DynamicIsland-IPA
+          path: out/KiasuoPulse-DynamicIsland.ipa
+
+      - name: Upload KiasuoPulse-Lite.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: KiasuoPulse-Lite-IPA
+          path: out/KiasuoPulse-Lite.ipa
+
+      - name: Publish latest GitHub Release (direct download links)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git tag -f latest
+          git push -f origin latest
+          gh release delete latest -y || true
+          gh release create latest \
+            out/KiasuoPulse-DynamicIsland.ipa \
+            out/KiasuoPulse-Lite.ipa \
+            --title "КИАСУО PULSE · Latest iOS IPA" \
+            --notes "Универсальный нативный iOS-дневник для любого ученика КИАСУО (Красноярский край). Скачай нужный .ipa и установи через SideStore / AltStore / Sideloadly."

@@ -1,0 +1,7 @@
+*.xcodeproj
+Generated/
+build-full/
+build-lite/
+out/
+.DS_Store
+DerivedData/
