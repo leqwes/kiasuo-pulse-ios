@@ -41,8 +41,9 @@ enum BellPreset: String, CaseIterable, Codable, Identifiable {
 
     var id: String { rawValue }
 
-    /// Returns (start, end) HH:mm for 1-based lesson number
-    func slot(for lessonNum: Int) -> (String, String) {
+    /// Returns (start, end) HH:mm for 1-based lesson number.
+    /// If firstLessonShort30 is true (e.g. Разговоры о важном / Россия — мои горизонты), lesson 1 is 30 min.
+    func slot(for lessonNum: Int, firstLessonShort30: Bool = false) -> (String, String) {
         let idx = max(1, lessonNum) - 1
         let startMin: Int
         let dur: Int
@@ -54,9 +55,25 @@ enum BellPreset: String, CaseIterable, Codable, Identifiable {
         case .shift900_45: startMin = 9 * 60 + 0; dur = 45
         }
         let gap = 10
+        if firstLessonShort30 {
+            let firstDur = 30
+            if idx == 0 {
+                return (Self.fmt(startMin), Self.fmt(startMin + firstDur))
+            }
+            let s = startMin + firstDur + gap + (idx - 1) * (dur + gap)
+            return (Self.fmt(s), Self.fmt(s + dur))
+        }
         let s = startMin + idx * (dur + gap)
         let e = s + dur
         return (Self.fmt(s), Self.fmt(e))
+    }
+
+    static func isShort30FirstLesson(_ subject: String) -> Bool {
+        let lower = subject.lowercased()
+        return lower.contains("разговоры о важном")
+            || lower.contains("разваж")
+            || lower.contains("горизонт")
+            || lower.contains("росгор")
     }
 
     private static func fmt(_ mins: Int) -> String {
@@ -174,6 +191,32 @@ enum ScheduleEngine {
 
     static func dateAtSeconds(_ seconds: Int, on dayDate: Date) -> Date {
         Calendar.current.startOfDay(for: dayDate).addingTimeInterval(TimeInterval(seconds))
+    }
+
+    private static let isoKeyFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f
+    }()
+
+    static func isoDateKey(from date: Date) -> String {
+        isoKeyFormatter.string(from: date)
+    }
+
+    /// Maps a weekday key (1=Mon..6=Sat) to the concrete calendar Date of this school week
+    /// (on Sunday, maps to the upcoming week starting tomorrow Monday).
+    static func targetDate(forWeekday dayKey: Int, relativeTo now: Date) -> Date {
+        let cal = Calendar.current
+        let todayStart = cal.startOfDay(for: now)
+        let curJs = jsWeekday(from: now) // 0=Sun, 1=Mon..6=Sat
+        let delta: Int
+        if curJs == 0 {
+            delta = dayKey // Sun -> Mon is +1, Tue is +2 ...
+        } else {
+            delta = dayKey - curJs
+        }
+        return cal.date(byAdding: .day, value: delta, to: todayStart) ?? todayStart
     }
 
     static func liveStatus(at now: Date, days: [Int: ScheduleDay], className: String) -> LiveScheduleStatus {

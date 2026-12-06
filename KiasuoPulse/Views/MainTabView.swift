@@ -160,12 +160,12 @@ private struct TopIslandPill: View {
     @Binding var expanded: Bool
 
     var body: some View {
-        let initialPhase = ScheduleEngine.liveStatus(at: Date(), days: store.scheduleDays, className: store.displayClass).phase
+        let initialPhase = ScheduleEngine.liveStatus(at: Date(), days: store.effectiveDays(relativeTo: Date()), className: store.displayClass).phase
         let interval: TimeInterval = (initialPhase == .active || initialPhase == .breakTime || initialPhase == .before) ? 1.0 : 20.0
 
         TimelineView(.periodic(from: .now, by: interval)) { context in
             let now = context.date
-            let status = ScheduleEngine.liveStatus(at: now, days: store.scheduleDays, className: store.displayClass)
+            let status = ScheduleEngine.liveStatus(at: now, days: store.effectiveDays(relativeTo: now), className: store.displayClass)
 
             Button {
                 withAnimation(.easeOut(duration: 0.2)) {

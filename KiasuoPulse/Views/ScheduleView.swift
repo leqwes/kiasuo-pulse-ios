@@ -3,20 +3,23 @@ import SwiftUI
 struct ScheduleView: View {
     @ObservedObject var store: KiasuoStore
     @Binding var selectedDay: Int
+    @State private var showEditor = false
 
     var body: some View {
-        let initial = ScheduleEngine.liveStatus(at: Date(), days: store.scheduleDays, className: store.displayClass)
+        let initial = ScheduleEngine.liveStatus(at: Date(), days: store.effectiveDays(relativeTo: Date()), className: store.displayClass)
         let interval: TimeInterval = (initial.phase == .active || initial.phase == .breakTime || initial.phase == .before) ? 1.0 : 30.0
 
         TimelineView(.periodic(from: .now, by: interval)) { context in
             let now = context.date
-            let status = ScheduleEngine.liveStatus(at: now, days: store.scheduleDays, className: store.displayClass)
+            let effDays = store.effectiveDays(relativeTo: now)
+            let status = ScheduleEngine.liveStatus(at: now, days: effDays, className: store.displayClass)
             let hasSat = store.hasSaturdayClasses
             let dayRange = hasSat ? Array(1...6) : Array(1...5)
             let todayKey = ScheduleEngine.todaySchoolKey(from: now, hasSaturday: hasSat)
             let isViewingToday = todayKey != nil && selectedDay == todayKey
             let curSec = ScheduleEngine.currentSeconds(from: now)
-            let lessons = store.scheduleDays[selectedDay]?.lessons ?? []
+            let lessons = effDays[selectedDay]?.lessons ?? []
+            let isOverridden = store.hasOverride(forWeekday: selectedDay, relativeTo: now)
 
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 14) {
@@ -33,26 +36,47 @@ struct ScheduleView: View {
                         }
                         Spacer()
 
-                        #if ENABLE_LIVE_ACTIVITY
-                        if status.activityLesson != nil {
-                            Button {
-                                store.toggleLiveActivity(for: now)
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: store.isLiveActivityRunning ? "livephoto.slash" : "rectangle.inset.filled.and.person.filled")
-                                        .font(.system(size: 11))
-                                    Text(store.isLiveActivityRunning ? "СТОП" : "ОСТРОВОК")
-                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        HStack(spacing: 6) {
+                            if status.phase != .empty {
+                                Button {
+                                    showEditor = true
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "camera.viewfinder")
+                                            .font(.system(size: 11, weight: .semibold))
+                                        Text("ЗАМЕНЫ")
+                                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    }
+                                    .foregroundColor(isOverridden ? PulseTheme.amber : .white.opacity(0.85))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        Capsule().fill(isOverridden ? PulseTheme.amber.opacity(0.18) : Color.white.opacity(0.10))
+                                    )
                                 }
-                                .foregroundColor(store.isLiveActivityRunning ? .white : PulseTheme.bg)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(
-                                    Capsule().fill(store.isLiveActivityRunning ? PulseTheme.red : Color.white)
-                                )
                             }
+
+                            #if ENABLE_LIVE_ACTIVITY
+                            if status.activityLesson != nil {
+                                Button {
+                                    store.toggleLiveActivity(for: now)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: store.isLiveActivityRunning ? "livephoto.slash" : "rectangle.inset.filled.and.person.filled")
+                                            .font(.system(size: 11))
+                                        Text(store.isLiveActivityRunning ? "СТОП" : "ОСТРОВОК")
+                                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    }
+                                    .foregroundColor(store.isLiveActivityRunning ? .white : PulseTheme.bg)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        Capsule().fill(store.isLiveActivityRunning ? PulseTheme.red : Color.white)
+                                    )
+                                }
+                            }
+                            #endif
                         }
-                        #endif
                     }
 
                     // Live Banner
@@ -173,6 +197,30 @@ struct ScheduleView: View {
                                 }
                                 .buttonStyle(.plain)
                             }
+                        }
+
+                        if isOverridden {
+                            HStack(spacing: 8) {
+                                Circle().fill(PulseTheme.amber).frame(width: 7, height: 7)
+                                Text("ЗАМЕНЫ НА \(ScheduleEngine.formattedDate(from: ScheduleEngine.targetDate(forWeekday: selectedDay, relativeTo: now)).uppercased()) · АВТОСБРОС")
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(PulseTheme.amber)
+                                    .lineLimit(1)
+                                Spacer()
+                                Button {
+                                    store.clearDayOverride(forWeekday: selectedDay, relativeTo: now)
+                                } label: {
+                                    Text("СБРОСИТЬ")
+                                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(Capsule().fill(Color.white.opacity(0.14)))
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .liquidGlassBreak(cornerRadius: 14)
                         }
 
                         if lessons.isEmpty {
@@ -314,6 +362,9 @@ struct ScheduleView: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, 108)
             }
+        }
+        .sheet(isPresented: $showEditor) {
+            ScheduleEditorSheet(store: store, dayKey: selectedDay)
         }
     }
 

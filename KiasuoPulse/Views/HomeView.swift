@@ -288,11 +288,11 @@ private struct HomeLiveStatusCard: View {
     let onOpenSchedule: (Int) -> Void
 
     var body: some View {
-        let initial = ScheduleEngine.liveStatus(at: Date(), days: store.scheduleDays, className: store.displayClass)
+        let initial = ScheduleEngine.liveStatus(at: Date(), days: store.effectiveDays(relativeTo: Date()), className: store.displayClass)
         let interval: TimeInterval = (initial.phase == .active || initial.phase == .breakTime || initial.phase == .before) ? 1.0 : 30.0
 
         TimelineView(.periodic(from: .now, by: interval)) { context in
-            let status = ScheduleEngine.liveStatus(at: context.date, days: store.scheduleDays, className: store.displayClass)
+            let status = ScheduleEngine.liveStatus(at: context.date, days: store.effectiveDays(relativeTo: context.date), className: store.displayClass)
             Button {
                 if status.phase == .empty {
                     store.loginSheetMode = .auth

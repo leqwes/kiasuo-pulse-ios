@@ -20,6 +20,7 @@ final class KiasuoStore: ObservableObject {
     @Published var periodId: String = ""
 
     @Published var scheduleDays: [Int: ScheduleDay] = [:]
+    @Published var scheduleOverrides: [String: [ScheduleLesson]] = [:]  // "YYYY-MM-DD" -> overridden lessons
     @Published var bellPreset: BellPreset = .shift820_40
 
     @Published var grades: [GradeItem] = []
@@ -64,6 +65,7 @@ final class KiasuoStore: ObservableObject {
     private let class11Key = "kp_class11_id"
     private let bellPresetKey = "kp_bell_preset"
     private let scheduleDaysKey = "kp_schedule_days_v1"
+    private let scheduleOverridesKey = "kp_schedule_overrides_v1"
     private let gradesKey = "kp_cached_grades_v1"
     private let finalsKey = "kp_cached_finals_v1"
     private let hwKey = "kp_cached_hw_v1"
@@ -125,6 +127,12 @@ final class KiasuoStore: ObservableObject {
            let decoded = try? JSONDecoder().decode([Int: ScheduleDay].self, from: data) {
             scheduleDays = decoded
         }
+        if let data = defaults.data(forKey: scheduleOverridesKey),
+           let decoded = try? JSONDecoder().decode([String: [ScheduleLesson]].self, from: data) {
+            // Auto-prune overrides older than 2 days so next week automatically reverts to KIASUO
+            let cutoff = ScheduleEngine.isoDateKey(from: Calendar.current.date(byAdding: .day, value: -2, to: Date()) ?? Date())
+            scheduleOverrides = decoded.filter { $0.key >= cutoff }
+        }
         if let data = defaults.data(forKey: finalsKey),
            let decoded = try? JSONDecoder().decode([String: FinalClassGrades].self, from: data) {
             finalClasses = decoded
@@ -171,6 +179,76 @@ final class KiasuoStore: ObservableObject {
         }
     }
 
+    private func persistOverrides() {
+        if let data = try? JSONEncoder().encode(scheduleOverrides) {
+            defaults.set(data, forKey: scheduleOverridesKey)
+        }
+    }
+
+    func effectiveDays(relativeTo now: Date = Date()) -> [Int: ScheduleDay] {
+        var result = scheduleDays
+        for wd in 1...6 {
+            let dateKey = ScheduleEngine.isoDateKey(from: ScheduleEngine.targetDate(forWeekday: wd, relativeTo: now))
+            if let customLessons = scheduleOverrides[dateKey] {
+                result[wd] = ScheduleDay(
+                    key: wd,
+                    name: ScheduleEngine.weekdaysFull[wd],
+                    short: ScheduleEngine.weekdaysShort[wd],
+                    lessons: customLessons
+                )
+            }
+        }
+        return result
+    }
+
+    func hasOverride(forWeekday dayKey: Int, relativeTo now: Date = Date()) -> Bool {
+        let dateKey = ScheduleEngine.isoDateKey(from: ScheduleEngine.targetDate(forWeekday: dayKey, relativeTo: now))
+        return scheduleOverrides[dateKey] != nil
+    }
+
+    var allKnownLessons: [ScheduleLesson] {
+        scheduleDays.values.flatMap(\.lessons)
+    }
+
+    var allKnownSubjectNames: [String] {
+        let fromSched = scheduleDays.values.flatMap(\.lessons).map(\.subject)
+        let fromGrades = subjects.map(\.subject)
+        return Array(Set(fromSched + fromGrades)).sorted()
+    }
+
+    func saveDayOverride(forWeekday dayKey: Int, items: [ParsedPhotoLesson], relativeTo now: Date = Date()) {
+        let dateKey = ScheduleEngine.isoDateKey(from: ScheduleEngine.targetDate(forWeekday: dayKey, relativeTo: now))
+        let isShort30 = items.first.map { BellPreset.isShort30FirstLesson($0.subject) } ?? false
+
+        let built: [ScheduleLesson] = items.enumerated().map { idx, item in
+            let num = idx + 1
+            let (s, e) = bellPreset.slot(for: num, firstLessonShort30: isShort30)
+            return ScheduleLesson(
+                num: num,
+                start: s,
+                end: e,
+                subject: item.subject.trimmingCharacters(in: .whitespacesAndNewlines),
+                short: ScheduleEngine.shortenSubject(item.subject),
+                room: item.room.trimmingCharacters(in: .whitespacesAndNewlines),
+                teacher: item.teacher.trimmingCharacters(in: .whitespacesAndNewlines),
+                theme: "",
+                isConsultation: item.subject.lowercased().contains("консультац")
+            )
+        }
+        scheduleOverrides[dateKey] = built
+        persistOverrides()
+        updateLiveActivityIfRunning(at: now)
+        statusMessage = "Замены сохранены на \(dateKey)"
+    }
+
+    func clearDayOverride(forWeekday dayKey: Int, relativeTo now: Date = Date()) {
+        let dateKey = ScheduleEngine.isoDateKey(from: ScheduleEngine.targetDate(forWeekday: dayKey, relativeTo: now))
+        scheduleOverrides.removeValue(forKey: dateKey)
+        persistOverrides()
+        updateLiveActivityIfRunning(at: now)
+        statusMessage = "Возвращено расписание КИАСУО"
+    }
+
     private func persistGrades() {
         if let data = try? JSONEncoder().encode(grades) {
             defaults.set(data, forKey: gradesKey)
@@ -199,11 +277,11 @@ final class KiasuoStore: ObservableObject {
     func setBellPreset(_ preset: BellPreset) {
         bellPreset = preset
         defaults.set(preset.rawValue, forKey: bellPresetKey)
-        // Re-apply preset times to cached schedule immediately
         var updated: [Int: ScheduleDay] = [:]
         for (k, day) in scheduleDays {
+            let short30 = day.lessons.first.map { $0.num == 1 && BellPreset.isShort30FirstLesson($0.subject) } ?? false
             let newLessons = day.lessons.map { l in
-                let (s, e) = preset.slot(for: l.num)
+                let (s, e) = preset.slot(for: l.num, firstLessonShort30: short30)
                 return ScheduleLesson(
                     num: l.num, start: s, end: e, subject: l.subject, short: l.short,
                     room: l.room, teacher: l.teacher, theme: l.theme, isConsultation: l.isConsultation
@@ -213,6 +291,21 @@ final class KiasuoStore: ObservableObject {
         }
         scheduleDays = updated
         persistSchedule()
+
+        // Also recompute times in active date overrides
+        var updatedOverrides: [String: [ScheduleLesson]] = [:]
+        for (dk, list) in scheduleOverrides {
+            let short30 = list.first.map { $0.num == 1 && BellPreset.isShort30FirstLesson($0.subject) } ?? false
+            updatedOverrides[dk] = list.map { l in
+                let (s, e) = preset.slot(for: l.num, firstLessonShort30: short30)
+                return ScheduleLesson(
+                    num: l.num, start: s, end: e, subject: l.subject, short: l.short,
+                    room: l.room, teacher: l.teacher, theme: l.theme, isConsultation: l.isConsultation
+                )
+            }
+        }
+        scheduleOverrides = updatedOverrides
+        persistOverrides()
     }
 
     func selectPeriod(_ newPeriodId: String) {
@@ -726,11 +819,29 @@ final class KiasuoStore: ObservableObject {
             var daysOut: [Int: ScheduleDay] = [:]
             for (wd, list) in builtDays {
                 let sorted = list.sorted { $0.num < $1.num }
+                let short30 = sorted.first.map { $0.num == 1 && BellPreset.isShort30FirstLesson($0.subject) } ?? false
+                let timed: [ScheduleLesson] = sorted.map { l in
+                    // Re-apply smart 30m first-lesson shift when KIASUO didn't supply explicit start/end
+                    let (defS, defE) = bellPreset.slot(for: l.num, firstLessonShort30: short30)
+                    let (plainS, plainE) = bellPreset.slot(for: l.num, firstLessonShort30: false)
+                    let useSmart = (l.start == plainS && l.end == plainE)
+                    return ScheduleLesson(
+                        num: l.num,
+                        start: useSmart ? defS : l.start,
+                        end: useSmart ? defE : l.end,
+                        subject: l.subject,
+                        short: l.short,
+                        room: l.room,
+                        teacher: l.teacher,
+                        theme: l.theme,
+                        isConsultation: l.isConsultation
+                    )
+                }
                 daysOut[wd] = ScheduleDay(
                     key: wd,
                     name: ScheduleEngine.weekdaysFull[wd],
                     short: ScheduleEngine.weekdaysShort[wd],
-                    lessons: sorted
+                    lessons: timed
                 )
             }
             scheduleDays = daysOut
@@ -966,7 +1077,7 @@ final class KiasuoStore: ObservableObject {
             return
         }
 
-        let status = ScheduleEngine.liveStatus(at: now, days: scheduleDays, className: displayClass)
+        let status = ScheduleEngine.liveStatus(at: now, days: effectiveDays(relativeTo: now), className: displayClass)
         guard let lesson = status.activityLesson,
               let startD = status.intervalStart,
               let endD = status.intervalEnd else {
@@ -1022,7 +1133,7 @@ final class KiasuoStore: ObservableObject {
             isLiveActivityRunning = false
             return
         }
-        let status = ScheduleEngine.liveStatus(at: now, days: scheduleDays, className: displayClass)
+        let status = ScheduleEngine.liveStatus(at: now, days: effectiveDays(relativeTo: now), className: displayClass)
         guard let lesson = status.activityLesson,
               let startD = status.intervalStart,
               let endD = status.intervalEnd else {

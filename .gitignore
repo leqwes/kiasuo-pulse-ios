@@ -3,5 +3,6 @@ Generated/
 build-full/
 build-lite/
 out/
+dist/
 .DS_Store
 DerivedData/
