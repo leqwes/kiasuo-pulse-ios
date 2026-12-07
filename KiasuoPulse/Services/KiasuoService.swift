@@ -284,10 +284,10 @@ final class KiasuoStore: ObservableObject {
 
     func saveDayOverride(forWeekday dayKey: Int, items: [ParsedPhotoLesson], relativeTo now: Date = Date()) {
         let dateKey = ScheduleEngine.isoDateKey(from: ScheduleEngine.targetDate(forWeekday: dayKey, relativeTo: now))
-        let isShort30 = items.first.map { BellPreset.isShort30FirstLesson($0.subject) } ?? false
+        let isShort30 = items.first.map { ($0.lessonNum ?? 1) == 1 && BellPreset.isShort30FirstLesson($0.subject) } ?? false
 
         let built: [ScheduleLesson] = items.enumerated().map { idx, item in
-            let num = idx + 1
+            let num = item.lessonNum ?? (idx + 1)
             let (s, e) = bellPreset.slot(for: num, firstLessonShort30: isShort30)
             return ScheduleLesson(
                 num: num,

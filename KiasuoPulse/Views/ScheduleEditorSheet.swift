@@ -9,8 +9,13 @@ struct ScheduleEditorSheet: View {
 
     @State private var draft: [ParsedPhotoLesson] = []
     @State private var pickedItem: PhotosPickerItem? = nil
+    @State private var scannedImage: UIImage? = nil
+    @State private var detectedClasses: [String] = []
+    @State private var selectedScanClass: String = ""
+    @State private var detectedPhotoWeekday: Int? = nil
     @State private var isScanning = false
     @State private var scanNote = ""
+    @State private var scanIsError = false
     @State private var customSubject = ""
     @State private var customRoom = ""
 
@@ -38,7 +43,7 @@ struct ScheduleEditorSheet: View {
                                     .tracking(1.2)
                                     .foregroundColor(.white.opacity(0.8))
                                 Spacer()
-                                Text(store.displayClass)
+                                Text(selectedScanClass.isEmpty ? store.displayClass : selectedScanClass)
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(PulseTheme.redBright)
                                     .padding(.horizontal, 8)
@@ -46,7 +51,7 @@ struct ScheduleEditorSheet: View {
                                     .background(Capsule().fill(PulseTheme.red.opacity(0.2)))
                             }
 
-                            Text("Выбери фото расписания от классного руководителя — iPhone сам найдёт столбец \(store.displayClass) и расставит уроки и кабинеты.")
+                            Text("Выбери фото расписания от классного руководителя — iPhone нарежет сетку таблицы по строкам, найдёт столбец \(store.displayClass) и расставит уроки и кабинеты.")
                                 .font(.system(size: 12))
                                 .foregroundColor(.white.opacity(0.58))
 
@@ -59,7 +64,7 @@ struct ScheduleEditorSheet: View {
                                         Image(systemName: "photo.on.rectangle.angled")
                                             .font(.system(size: 13, weight: .bold))
                                     }
-                                    Text(isScanning ? "РАСПОЗНАЮ ТАБЛИЦУ..." : "ВЫБРАТЬ ФОТО РАСПИСАНИЯ")
+                                    Text(isScanning ? "НАРЕЗАЮ СЕТКУ И ЧИТАЮ..." : "ВЫБРАТЬ ФОТО РАСПИСАНИЯ")
                                         .font(.system(size: 11, weight: .bold, design: .monospaced))
                                 }
                                 .frame(maxWidth: .infinity)
@@ -68,10 +73,45 @@ struct ScheduleEditorSheet: View {
                             }
                             .disabled(isScanning)
 
+                            // Detected class columns selector (instant 1-tap switch if multiple classes on photo)
+                            if !detectedClasses.isEmpty, let img = scannedImage {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("НАЙДЕННЫЕ СТОЛБЦЫ НА ФОТО:")
+                                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                        .foregroundColor(.white.opacity(0.45))
+
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        HStack(spacing: 6) {
+                                            ForEach(detectedClasses, id: \.self) { cls in
+                                                let active = cls == selectedScanClass
+                                                Button {
+                                                    runScan(image: img, targetClass: cls)
+                                                } label: {
+                                                    Text(cls)
+                                                        .font(.system(size: 11, weight: active ? .bold : .medium, design: .monospaced))
+                                                        .foregroundColor(active ? PulseTheme.bg : .white.opacity(0.85))
+                                                        .padding(.horizontal, 10)
+                                                        .padding(.vertical, 5)
+                                                        .background(Capsule().fill(active ? Color.white : Color.white.opacity(0.10)))
+                                                }
+                                                .buttonStyle(.plain)
+                                                .disabled(isScanning)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if let photoWd = detectedPhotoWeekday, photoWd != dayKey, (1...6).contains(photoWd) {
+                                Text("Внимание: на фото написано «\(ScheduleEngine.weekdaysFull[photoWd])», а открыт «\(ScheduleEngine.weekdaysFull[dayKey])».")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(PulseTheme.amber)
+                            }
+
                             if !scanNote.isEmpty {
                                 Text(scanNote)
                                     .font(.system(size: 11, design: .monospaced))
-                                    .foregroundColor(PulseTheme.emerald)
+                                    .foregroundColor(scanIsError ? PulseTheme.amber : PulseTheme.emerald)
                             }
                         }
                         .padding(16)
@@ -99,13 +139,14 @@ struct ScheduleEditorSheet: View {
                                     .padding(16)
                                     .background(RoundedRectangle(cornerRadius: 16).fill(Color.white.opacity(0.04)))
                             } else {
-                                let short30 = draft.first.map { BellPreset.isShort30FirstLesson($0.subject) } ?? false
+                                let short30 = draft.first.map { ($0.lessonNum ?? 1) == 1 && BellPreset.isShort30FirstLesson($0.subject) } ?? false
                                 VStack(spacing: 8) {
                                     ForEach(Array(draft.enumerated()), id: \.element.id) { idx, item in
-                                        let (startT, endT) = store.bellPreset.slot(for: idx + 1, firstLessonShort30: short30)
+                                        let slotNum = item.lessonNum ?? (idx + 1)
+                                        let (startT, endT) = store.bellPreset.slot(for: slotNum, firstLessonShort30: short30)
                                         HStack(spacing: 8) {
                                             VStack(spacing: 2) {
-                                                Text("\(idx + 1)")
+                                                Text("\(slotNum)")
                                                     .font(.system(size: 12, weight: .bold, design: .monospaced))
                                                     .foregroundColor(.white)
                                                 Text(startT)
@@ -124,7 +165,7 @@ struct ScheduleEditorSheet: View {
                                                         .foregroundColor(.white.opacity(0.75))
                                                         .padding(.horizontal, 7)
                                                         .padding(.vertical, 3)
-                                                        .frame(width: 78)
+                                                        .frame(width: 84)
                                                         .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.07)))
                                                     Text("\(startT)–\(endT)")
                                                         .font(.system(size: 10, design: .monospaced))
@@ -159,6 +200,7 @@ struct ScheduleEditorSheet: View {
 
                                                 Button {
                                                     draft.remove(at: idx)
+                                                    renumberSequentialIfNeeded()
                                                 } label: {
                                                     Image(systemName: "trash")
                                                         .font(.system(size: 11, weight: .semibold))
@@ -191,7 +233,8 @@ struct ScheduleEditorSheet: View {
                                         ForEach(store.allKnownSubjectNames, id: \.self) { subj in
                                             Button {
                                                 let teacher = store.allKnownLessons.first(where: { $0.subject == subj })?.teacher ?? ""
-                                                draft.append(ParsedPhotoLesson(subject: subj, room: "", teacher: teacher))
+                                                let nextSlot = (draft.last?.lessonNum ?? draft.count) + 1
+                                                draft.append(ParsedPhotoLesson(lessonNum: nextSlot, subject: subj, room: "", teacher: teacher))
                                             } label: {
                                                 Text("+ \(ScheduleEngine.shortenSubject(subj))")
                                                     .font(.system(size: 11, weight: .medium, design: .monospaced))
@@ -223,7 +266,13 @@ struct ScheduleEditorSheet: View {
                                 Button {
                                     let s = customSubject.trimmingCharacters(in: .whitespacesAndNewlines)
                                     guard !s.isEmpty else { return }
-                                    draft.append(ParsedPhotoLesson(subject: s, room: customRoom.trimmingCharacters(in: .whitespacesAndNewlines), teacher: ""))
+                                    let nextSlot = (draft.last?.lessonNum ?? draft.count) + 1
+                                    draft.append(ParsedPhotoLesson(
+                                        lessonNum: nextSlot,
+                                        subject: s,
+                                        room: customRoom.trimmingCharacters(in: .whitespacesAndNewlines),
+                                        teacher: ""
+                                    ))
                                     customSubject = ""
                                     customRoom = ""
                                 } label: {
@@ -278,35 +327,63 @@ struct ScheduleEditorSheet: View {
         .onAppear {
             let existing = store.effectiveDays()[dayKey]?.lessons ?? []
             draft = existing.map {
-                ParsedPhotoLesson(subject: $0.subject, room: $0.room, teacher: $0.teacher)
+                ParsedPhotoLesson(lessonNum: $0.num, subject: $0.subject, room: $0.room, teacher: $0.teacher)
             }
         }
-        .onChange(of: pickedItem) { newItem in
+        .onChange(of: pickedItem) { _, newItem in
             guard let newItem else { return }
             isScanning = true
             scanNote = ""
+            scanIsError = false
             Task {
-                defer {
-                    isScanning = false
-                    pickedItem = nil
-                }
+                defer { pickedItem = nil }
                 guard let data = try? await newItem.loadTransferable(type: Data.self),
                       let uiImage = UIImage(data: data) else {
+                    isScanning = false
+                    scanIsError = true
                     scanNote = "Не удалось загрузить фото"
                     return
                 }
-                let parsed = await SchedulePhotoParser.parse(
-                    image: uiImage,
-                    targetClass: store.schoolClass,
-                    knownLessons: store.allKnownLessons
-                )
-                if parsed.isEmpty {
-                    scanNote = "Столбец \(store.displayClass) не найден — попробуй обрезать фото ближе к таблице"
-                } else {
-                    draft = parsed
-                    scanNote = "Найдено уроков для \(store.displayClass): \(parsed.count). Проверь и нажми «Сохранить»."
-                }
+                scannedImage = uiImage
+                await performScan(image: uiImage, targetClass: store.schoolClass)
             }
+        }
+    }
+
+    private func runScan(image: UIImage, targetClass: String) {
+        isScanning = true
+        scanNote = ""
+        scanIsError = false
+        Task {
+            await performScan(image: image, targetClass: targetClass)
+        }
+    }
+
+    @MainActor
+    private func performScan(image: UIImage, targetClass: String) async {
+        defer { isScanning = false }
+        let result = await SchedulePhotoParser.parse(
+            image: image,
+            targetClass: targetClass,
+            knownLessons: store.allKnownLessons
+        )
+        detectedClasses = result.detectedClasses
+        detectedPhotoWeekday = result.detectedWeekday
+        selectedScanClass = result.matchedClass ?? SchedulePhotoParser.normalizeClassToken(targetClass)
+
+        if result.lessons.isEmpty {
+            scanIsError = true
+            if !result.detectedClasses.isEmpty {
+                scanNote = "Столбец \(targetClass.isEmpty ? store.displayClass : targetClass) не найден. Выбери свой класс выше (\(result.detectedClasses.joined(separator: ", ")))."
+            } else {
+                scanNote = "Таблица не распознана — попробуй более чёткое фото или обрежь ближе к столбцу класса."
+            }
+        } else {
+            draft = result.lessons
+            scanIsError = false
+            let clsLabel = result.matchedClass ?? store.displayClass
+            let gridHint = result.usedGridSlicing ? " · сетка \(result.gridRowCount) стр." : ""
+            scanNote = "Столбец \(clsLabel)\(gridHint): найдено \(result.lessons.count) ур. Проверь и нажми «Сохранить»."
         }
     }
 
@@ -328,7 +405,17 @@ struct ScheduleEditorSheet: View {
         let target = index + delta
         guard draft.indices.contains(index), draft.indices.contains(target) else { return }
         withAnimation(.easeOut(duration: 0.15)) {
+            let slotA = draft[index].lessonNum ?? (index + 1)
+            let slotB = draft[target].lessonNum ?? (target + 1)
             draft.swapAt(index, target)
+            draft[index].lessonNum = slotA
+            draft[target].lessonNum = slotB
+        }
+    }
+
+    private func renumberSequentialIfNeeded() {
+        for idx in draft.indices {
+            draft[idx].lessonNum = idx + 1
         }
     }
 }
