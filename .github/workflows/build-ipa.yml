@@ -19,8 +19,9 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Build Full IPA (with Dynamic Island · 2 App IDs)
+      - name: Build Full IPA (with Dynamic Island & Widgets · 2 App IDs)
         run: |
+          set -euo pipefail
           mkdir -p Generated
           xcodegen generate --spec project.yml
           xcodebuild build \
@@ -36,10 +37,28 @@ jobs:
 
           mkdir -p out/full/Payload
           cp -R build-full/Build/Products/Release-iphoneos/KiasuoPulse.app out/full/Payload/
+
+          # Verify PlugIns/KiasuoPulseWidgets.appex is properly embedded
+          test -d out/full/Payload/KiasuoPulse.app/PlugIns/KiasuoPulseWidgets.appex
+          test -f out/full/Payload/KiasuoPulse.app/PlugIns/KiasuoPulseWidgets.appex/KiasuoPulseWidgets
+          ls -la out/full/Payload/KiasuoPulse.app/PlugIns/KiasuoPulseWidgets.appex
+
+          # Ad-hoc sign with App Group entitlements so AltStore / SideStore / iloader discover and rewrite App Groups
+          codesign --force --sign - \
+            --entitlements Entitlements/KiasuoPulseWidgets.entitlements \
+            out/full/Payload/KiasuoPulse.app/PlugIns/KiasuoPulseWidgets.appex
+          codesign --force --sign - \
+            --entitlements Entitlements/KiasuoPulse.entitlements \
+            out/full/Payload/KiasuoPulse.app
+
+          codesign --display --entitlements - out/full/Payload/KiasuoPulse.app/PlugIns/KiasuoPulseWidgets.appex || true
+          codesign --display --entitlements - out/full/Payload/KiasuoPulse.app || true
+
           (cd out/full && zip -qr ../KiasuoPulse-DynamicIsland.ipa Payload)
 
       - name: Build Lite IPA (1 App ID · without Widget Extension)
         run: |
+          set -euo pipefail
           rm -rf KiasuoPulse.xcodeproj Generated
           mkdir -p Generated
           xcodegen generate --spec project-lite.yml
@@ -82,4 +101,4 @@ jobs:
             out/KiasuoPulse-DynamicIsland.ipa \
             out/KiasuoPulse-Lite.ipa \
             --title "КИАСУО PULSE · Latest iOS IPA" \
-            --notes "Универсальный нативный iOS-дневник для любого ученика КИАСУО (Красноярский край). Скачай нужный .ipa и установи через SideStore / AltStore / Sideloadly."
+            --notes "Универсальный нативный iOS-дневник для любого ученика КИАСУО (Красноярский край): долгоживущая сессия с куками и скрытым обновлением, автопереключение Dynamic Island на перемену, Команды (AppIntents) и виджеты."

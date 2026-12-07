@@ -5,5 +5,7 @@ import WidgetKit
 struct KiasuoPulseWidgetsBundle: WidgetBundle {
     var body: some Widget {
         LessonLiveActivityWidget()
+        NextLessonWidget()
+        GradesSummaryWidget()
     }
 }

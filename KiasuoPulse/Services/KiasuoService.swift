@@ -1,10 +1,19 @@
 import CryptoKit
 import Foundation
 import UserNotifications
+import WebKit
+import WidgetKit
 
 #if ENABLE_LIVE_ACTIVITY && canImport(ActivityKit)
 import ActivityKit
 #endif
+
+enum SilentRefreshOutcome {
+    case refreshed(HarvestedWebSession)
+    case redirectedToGosuslugi(String)
+    case networkError(String)
+    case timedOut
+}
 
 @MainActor
 final class KiasuoStore: ObservableObject {
@@ -44,15 +53,18 @@ final class KiasuoStore: ObservableObject {
     @Published var isSilentRefreshing: Bool = false
     @Published var silentRefreshTrigger: Int = 0
     @Published var isLiveActivityRunning: Bool = false
+    @Published var diagnostics: AuthDiagnostics = AuthDiagnostics()
 
     private var silentRefreshTimeoutTask: Task<Void, Never>? = nil
+    private var silentRefreshContinuation: CheckedContinuation<SilentRefreshOutcome, Never>? = nil
+    private var tokenBeforeSilentRefresh: String = ""
 
     enum LoginSheetMode {
         case auth
         case captureFinals
     }
 
-    private let defaults = UserDefaults.standard
+    private let defaults = SharedAppGroup.userDefaults
     private let tokenKey = "kp_bearer_token"
     private let studentKey = "kp_student_id"
     private let studentNameKey = "kp_student_name"
@@ -73,9 +85,27 @@ final class KiasuoStore: ObservableObject {
     private let tasksKey = "kp_custom_tasks_v1"
     private let lastSyncKey = "kp_last_sync_at"
 
+    private var allPersistenceKeys: [String] {
+        [
+            tokenKey, studentKey, studentNameKey, schoolClassKey, schoolNameKey,
+            profilesKey, periodsKey, periodKey, class10Key, class11Key,
+            bellPresetKey, scheduleDaysKey, scheduleOverridesKey, gradesKey,
+            finalsKey, hwKey, doneHwKey, tasksKey, lastSyncKey
+        ]
+    }
+
     private var doneHomeworkIds: Set<Int> = []
 
     private init() {
+        SharedAppGroup.migrateStandardDefaultsIfNeeded(keys: allPersistenceKeys)
+
+        // Mirror any sliding Set-Cookie updates from URLSession back into WKWebsiteDataStore.default()
+        KiasuoSessionClient.shared.onCookiesMirrored = { cookies in
+            Task { @MainActor in
+                KiasuoWebHarvester.mirrorCookiesToWebKit(cookies)
+            }
+        }
+
         loadPersistedState()
         refreshNotificationAuthStatus()
         syncLiveActivityRunningFlag()
@@ -93,10 +123,25 @@ final class KiasuoStore: ObservableObject {
         !(scheduleDays[6]?.lessons.isEmpty ?? true)
     }
 
+    var hasStoredSession: Bool {
+        !cleanedToken(bearerToken).isEmpty || KiasuoSessionClient.shared.hasAnyCredentials()
+    }
+
     // MARK: - Persistence
 
     private func loadPersistedState() {
-        bearerToken = defaults.string(forKey: tokenKey) ?? ""
+        let authSession = KiasuoSessionClient.shared.reloadFromKeychain()
+        if !authSession.bearerToken.isEmpty {
+            bearerToken = authSession.bearerToken
+        } else if let legacyTok = defaults.string(forKey: tokenKey), !legacyTok.isEmpty {
+            bearerToken = cleanedToken(legacyTok)
+            KiasuoSessionClient.shared.updateBearerToken(bearerToken)
+        } else {
+            bearerToken = ""
+        }
+
+        diagnostics = KiasuoSessionClient.shared.loadDiagnostics()
+
         studentId = defaults.string(forKey: studentKey) ?? ""
         studentName = defaults.string(forKey: studentNameKey) ?? ""
         schoolClass = defaults.string(forKey: schoolClassKey) ?? ""
@@ -129,7 +174,6 @@ final class KiasuoStore: ObservableObject {
         }
         if let data = defaults.data(forKey: scheduleOverridesKey),
            let decoded = try? JSONDecoder().decode([String: [ScheduleLesson]].self, from: data) {
-            // Auto-prune overrides older than 2 days so next week automatically reverts to KIASUO
             let cutoff = ScheduleEngine.isoDateKey(from: Calendar.current.date(byAdding: .day, value: -2, to: Date()) ?? Date())
             scheduleOverrides = decoded.filter { $0.key >= cutoff }
         }
@@ -154,6 +198,28 @@ final class KiasuoStore: ObservableObject {
            let decoded = try? JSONDecoder().decode([CustomTask].self, from: data) {
             customTasks = decoded
         }
+    }
+
+    /// Reloads grades and diagnostics written in background by `RefreshKiasuoIslandIntent` in the shared App Group.
+    func reloadSharedCacheIfNewer() {
+        let auth = KiasuoSessionClient.shared.reloadFromKeychain()
+        if !auth.bearerToken.isEmpty {
+            bearerToken = auth.bearerToken
+        }
+        diagnostics = KiasuoSessionClient.shared.loadDiagnostics()
+        if let sharedSync = defaults.object(forKey: lastSyncKey) as? Date,
+           (lastSyncAt == nil || sharedSync > lastSyncAt!) {
+            lastSyncAt = sharedSync
+            if let data = defaults.data(forKey: gradesKey),
+               let decoded = try? JSONDecoder().decode([GradeItem].self, from: data) {
+                grades = decoded
+                rebuildSubjects()
+            }
+        }
+    }
+
+    private func reloadWidgets() {
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
     private func persistProfile() {
@@ -238,6 +304,7 @@ final class KiasuoStore: ObservableObject {
         scheduleOverrides[dateKey] = built
         persistOverrides()
         updateLiveActivityIfRunning(at: now)
+        reloadWidgets()
         statusMessage = "Замены сохранены на \(dateKey)"
     }
 
@@ -246,6 +313,7 @@ final class KiasuoStore: ObservableObject {
         scheduleOverrides.removeValue(forKey: dateKey)
         persistOverrides()
         updateLiveActivityIfRunning(at: now)
+        reloadWidgets()
         statusMessage = "Возвращено расписание КИАСУО"
     }
 
@@ -292,7 +360,6 @@ final class KiasuoStore: ObservableObject {
         scheduleDays = updated
         persistSchedule()
 
-        // Also recompute times in active date overrides
         var updatedOverrides: [String: [ScheduleLesson]] = [:]
         for (dk, list) in scheduleOverrides {
             let short30 = list.first.map { $0.num == 1 && BellPreset.isShort30FirstLesson($0.subject) } ?? false
@@ -306,12 +373,15 @@ final class KiasuoStore: ObservableObject {
         }
         scheduleOverrides = updatedOverrides
         persistOverrides()
+        updateLiveActivityIfRunning()
+        reloadWidgets()
     }
 
     func selectPeriod(_ newPeriodId: String) {
         guard !newPeriodId.isEmpty, newPeriodId != periodId else { return }
         periodId = newPeriodId
         defaults.set(newPeriodId, forKey: periodKey)
+        reloadWidgets()
         Task { await syncAll(notifyNew: false) }
     }
 
@@ -327,10 +397,23 @@ final class KiasuoStore: ObservableObject {
         homeworks = []
         finalClasses = [:]
         persistProfile()
+        reloadWidgets()
         Task { await syncAll(notifyNew: false) }
     }
 
     func signOut() {
+        cancelSilentRefresh(with: .timedOut)
+        KiasuoSessionClient.shared.clearAllAuth()
+        diagnostics = KiasuoSessionClient.shared.loadDiagnostics()
+
+        // Also clear WKWebsiteDataStore cookies for kiasuo/gosuslugi on explicit user sign-out
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        store.getAllCookies { cookies in
+            for c in cookies where KiasuoSessionClient.isRelevantAuthDomain(c.domain) {
+                store.delete(c)
+            }
+        }
+
         bearerToken = ""
         studentId = ""
         studentName = ""
@@ -356,31 +439,17 @@ final class KiasuoStore: ObservableObject {
                     scheduleDaysKey, gradesKey, finalsKey, hwKey, lastSyncKey] {
             defaults.removeObject(forKey: key)
         }
+        reloadWidgets()
     }
 
-    // MARK: - JWT Helpers
-
-    var tokenExpiryDate: Date? {
-        let raw = cleanedToken(bearerToken)
-        let parts = raw.split(separator: ".")
-        guard parts.count >= 2 else { return nil }
-        var b64 = String(parts[1])
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        let rem = b64.count % 4
-        if rem != 0 { b64 += String(repeating: "=", count: 4 - rem) }
-        guard let data = Data(base64Encoded: b64),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let exp = json["exp"] as? TimeInterval else { return nil }
-        return Date(timeIntervalSince1970: exp)
-    }
+    // MARK: - Auth Session & Offscreen WKWebView Recovery
 
     var tokenStatusText: String {
-        guard !cleanedToken(bearerToken).isEmpty else {
+        guard hasStoredSession else {
             return "Не выполнен вход через Госуслуги"
         }
         if isSilentRefreshing {
-            return "Обновляем сессию..."
+            return "Продлеваем сессию через КИАСУО..."
         }
         if authExpired {
             return "Требуется повторный вход через Госуслуги"
@@ -388,40 +457,8 @@ final class KiasuoStore: ObservableObject {
         return "Аккаунт подключён · автообновление активно"
     }
 
-    func triggerSilentRefresh() {
-        guard !isSilentRefreshing else { return }
-        isSilentRefreshing = true
-        silentRefreshTrigger += 1
-        silentRefreshTimeoutTask?.cancel()
-        silentRefreshTimeoutTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 10_000_000_000)
-            if self.isSilentRefreshing {
-                self.isSilentRefreshing = false
-            }
-        }
-    }
-
-    func finishSilentRefresh(withNewToken token: String) {
-        silentRefreshTimeoutTask?.cancel()
-        isSilentRefreshing = false
-        saveCredentials(token: token)
-        Task { await syncAll(notifyNew: true, allowSilentRefresh: false) }
-    }
-
-    var isTokenExpiredLocally: Bool {
-        if cleanedToken(bearerToken).isEmpty { return true }
-        if let exp = tokenExpiryDate {
-            return exp.timeIntervalSinceNow < 30
-        }
-        return false
-    }
-
     private func cleanedToken(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.lowercased().hasPrefix("bearer ") {
-            return String(trimmed.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return trimmed
+        KiasuoSessionClient.shared.cleanedToken(raw)
     }
 
     func saveCredentials(token: String, studentId: String? = nil, periodId: String? = nil) {
@@ -429,6 +466,7 @@ final class KiasuoStore: ObservableObject {
         if !clean.isEmpty {
             self.bearerToken = clean
             defaults.set(clean, forKey: tokenKey)
+            KiasuoSessionClient.shared.updateBearerToken(clean)
             self.authExpired = false
         }
         if let sid = studentId, !sid.isEmpty {
@@ -438,6 +476,88 @@ final class KiasuoStore: ObservableObject {
         if let pid = periodId, !pid.isEmpty {
             self.periodId = pid
             defaults.set(pid, forKey: periodKey)
+        }
+    }
+
+    func applyWebHarvest(_ harvest: HarvestedWebSession) {
+        KiasuoSessionClient.shared.updateFromWebHarvest(
+            bearerToken: harvest.bearerToken,
+            refreshToken: harvest.refreshToken,
+            refreshEndpoint: harvest.refreshEndpoint,
+            cookies: harvest.cookies,
+            storageTokens: harvest.storageTokens,
+            storageKeyNames: harvest.storageKeyNames
+        )
+        let latest = KiasuoSessionClient.shared.currentSession()
+        if !latest.bearerToken.isEmpty {
+            self.bearerToken = latest.bearerToken
+            defaults.set(latest.bearerToken, forKey: tokenKey)
+        }
+        self.authExpired = false
+        self.diagnostics = KiasuoSessionClient.shared.loadDiagnostics()
+    }
+
+    /// Launches a hidden offscreen WKWebView (`WKWebsiteDataStore.default()`) on `https://pwa.kiasuo.ru/`
+    /// with a 9-second timeout so the PWA renews its own session just like the Safari Home Screen shortcut.
+    func runSilentWebViewRefresh() async -> SilentRefreshOutcome {
+        if isSilentRefreshing {
+            return .timedOut
+        }
+        tokenBeforeSilentRefresh = cleanedToken(bearerToken)
+        isSilentRefreshing = true
+        silentRefreshTrigger += 1
+        statusMessage = "Обновляем сессию КИАСУО..."
+
+        return await withCheckedContinuation { cont in
+            self.silentRefreshContinuation = cont
+            self.silentRefreshTimeoutTask?.cancel()
+            self.silentRefreshTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 9_000_000_000)
+                guard let self, self.isSilentRefreshing else { return }
+                self.cancelSilentRefresh(with: .timedOut)
+            }
+        }
+    }
+
+    func handleSilentWebHarvest(_ harvest: HarvestedWebSession) {
+        guard isSilentRefreshing else { return }
+        let newTok = cleanedToken(harvest.bearerToken ?? "")
+        let gotNewToken = !newTok.isEmpty && newTok != tokenBeforeSilentRefresh
+        let hasCookies = !harvest.cookies.isEmpty
+
+        // Always persist any newly discovered keys/cookies immediately
+        KiasuoSessionClient.shared.updateFromWebHarvest(
+            bearerToken: harvest.bearerToken,
+            refreshToken: harvest.refreshToken,
+            refreshEndpoint: harvest.refreshEndpoint,
+            cookies: harvest.cookies,
+            storageTokens: harvest.storageTokens,
+            storageKeyNames: harvest.storageKeyNames
+        )
+        diagnostics = KiasuoSessionClient.shared.loadDiagnostics()
+
+        if gotNewToken || (newTok.isEmpty && hasCookies) {
+            cancelSilentRefresh(with: .refreshed(harvest))
+        }
+    }
+
+    func handleSilentWebRedirectedToGosuslugi(domain: String) {
+        guard isSilentRefreshing else { return }
+        cancelSilentRefresh(with: .redirectedToGosuslugi(domain))
+    }
+
+    func handleSilentWebNetworkError(_ error: Error) {
+        guard isSilentRefreshing else { return }
+        cancelSilentRefresh(with: .networkError(error.localizedDescription))
+    }
+
+    private func cancelSilentRefresh(with outcome: SilentRefreshOutcome) {
+        silentRefreshTimeoutTask?.cancel()
+        silentRefreshTimeoutTask = nil
+        isSilentRefreshing = false
+        if let cont = silentRefreshContinuation {
+            silentRefreshContinuation = nil
+            cont.resume(returning: outcome)
         }
     }
 
@@ -538,158 +658,293 @@ final class KiasuoStore: ObservableObject {
         persistGrades()
     }
 
-    // MARK: - Universal Direct KIASUO API Sync
+    // MARK: - Authenticated API Requests with 2-Stage Session Recovery
 
-    private func makeRequest(url: URL) -> URLRequest {
-        var req = URLRequest(url: url)
-        req.httpMethod = "GET"
-        req.timeoutInterval = 20
-        req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
-        req.setValue("https://pwa.kiasuo.ru", forHTTPHeaderField: "Origin")
-        req.setValue("https://pwa.kiasuo.ru/", forHTTPHeaderField: "Referer")
-        req.setValue("Bearer \(cleanedToken(bearerToken))", forHTTPHeaderField: "Authorization")
-        return req
+    private func authenticatedGET(
+        url: URL,
+        allowSilentRefresh: Bool,
+        didAttemptRecovery: inout Bool
+    ) async -> KiasuoHTTPOutcome {
+        let initial = await KiasuoSessionClient.shared.performRequest(url: url, method: "GET")
+        syncLocalAuthSnapshot()
+
+        switch initial {
+        case .success:
+            authExpired = false
+            return initial
+
+        case .serverError, .networkError:
+            // NEVER drop session on URLError or 500-504
+            statusMessage = "Нет связи с КИАСУО"
+            return initial
+
+        case .authFailure(let status, let finalDomain, let redirectedToGosuslugi):
+            if didAttemptRecovery {
+                return initial
+            }
+            didAttemptRecovery = true
+
+            // Stage (a): Try refreshing via URLSession (works in background too)
+            let refreshedByURLSession = await KiasuoSessionClient.shared.attemptTokenRefreshViaURLSession()
+            syncLocalAuthSnapshot()
+            if refreshedByURLSession {
+                let retryA = await KiasuoSessionClient.shared.performRequest(url: url, method: "GET")
+                syncLocalAuthSnapshot()
+                if case .success = retryA {
+                    authExpired = false
+                    return retryA
+                }
+                if case .serverError = retryA {
+                    statusMessage = "Нет связи с КИАСУО"
+                    return retryA
+                }
+                if case .networkError = retryA {
+                    statusMessage = "Нет связи с КИАСУО"
+                    return retryA
+                }
+            }
+
+            // Stage (b): Foreground hidden offscreen WKWebView with WKWebsiteDataStore.default()
+            if allowSilentRefresh {
+                let webOutcome = await runSilentWebViewRefresh()
+                switch webOutcome {
+                case .refreshed(let harvest):
+                    applyWebHarvest(harvest)
+                    let retryB = await KiasuoSessionClient.shared.performRequest(url: url, method: "GET")
+                    syncLocalAuthSnapshot()
+                    switch retryB {
+                    case .success:
+                        authExpired = false
+                        return retryB
+                    case .serverError, .networkError:
+                        statusMessage = "Нет связи с КИАСУО"
+                        return retryB
+                    case .authFailure(_, let domB, let esiaB):
+                        if esiaB {
+                            markSessionGenuinelyExpired(httpStatus: status, domain: domB)
+                        } else {
+                            statusMessage = "Нет связи с КИАСУО"
+                        }
+                        return retryB
+                    }
+
+                case .redirectedToGosuslugi(let domain):
+                    // ONLY mark "Требуется повторный вход через Госуслуги" when even hidden WKWebView lands on esia.gosuslugi.ru
+                    markSessionGenuinelyExpired(httpStatus: status, domain: domain)
+                    return .authFailure(status: status, finalDomain: domain, redirectedToGosuslugi: true)
+
+                case .networkError(let desc):
+                    KiasuoSessionClient.shared.recordDiagnostics(
+                        httpStatus: nil,
+                        finalDomain: "pwa.kiasuo.ru",
+                        errorDescription: desc
+                    )
+                    diagnostics = KiasuoSessionClient.shared.loadDiagnostics()
+                    statusMessage = "Нет связи с КИАСУО"
+                    return .networkError(code: -1, description: desc)
+
+                case .timedOut:
+                    KiasuoSessionClient.shared.recordDiagnostics(
+                        httpStatus: status,
+                        finalDomain: finalDomain.isEmpty ? "pwa.kiasuo.ru" : finalDomain,
+                        errorDescription: "Таймаут скрытого WKWebView (9 сек)"
+                    )
+                    diagnostics = KiasuoSessionClient.shared.loadDiagnostics()
+                    statusMessage = "Нет связи с КИАСУО"
+                    return .networkError(code: URLError.timedOut.rawValue, description: "Таймаут обновления сессии")
+                }
+            } else {
+                // Background mode (BGAppRefreshTask): do NOT wipe cookies; notify if session expired (throttled max 1/3h)
+                if redirectedToGosuslugi {
+                    KiasuoSessionClient.shared.sendSessionExpiredNotificationIfAllowed()
+                } else {
+                    KiasuoSessionClient.shared.sendSessionExpiredNotificationIfAllowed()
+                }
+                return initial
+            }
+        }
     }
+
+    private func markSessionGenuinelyExpired(httpStatus: Int?, domain: String) {
+        authExpired = true
+        statusMessage = "Требуется повторный вход через Госуслуги"
+        KiasuoSessionClient.shared.recordDiagnostics(
+            httpStatus: httpStatus,
+            finalDomain: domain,
+            errorDescription: "Сессия истекла (редирект на \(domain))"
+        )
+        diagnostics = KiasuoSessionClient.shared.loadDiagnostics()
+        KiasuoSessionClient.shared.sendSessionExpiredNotificationIfAllowed()
+    }
+
+    private func syncLocalAuthSnapshot() {
+        let s = KiasuoSessionClient.shared.currentSession()
+        if !s.bearerToken.isEmpty && s.bearerToken != bearerToken {
+            bearerToken = s.bearerToken
+            defaults.set(s.bearerToken, forKey: tokenKey)
+        }
+        diagnostics = KiasuoSessionClient.shared.loadDiagnostics()
+    }
+
+    // MARK: - Universal Direct KIASUO API Sync
 
     @discardableResult
     func syncAll(notifyNew: Bool = true, allowSilentRefresh: Bool = true) async -> Bool {
-        let token = cleanedToken(bearerToken)
-        if token.isEmpty {
-            authExpired = true
+        if !hasStoredSession {
             statusMessage = "Войди через Госуслуги для загрузки дневника"
             return false
         }
 
-        if isTokenExpiredLocally && allowSilentRefresh {
-            triggerSilentRefresh()
-        }
-
+        if isSyncing { return false }
         isSyncing = true
         defer { isSyncing = false }
 
-        do {
-            // 1. Auto-discover student profile & class from /diary/api/user
-            let userOk = await syncUserProfile()
-            if !userOk && authExpired {
-                if allowSilentRefresh { triggerSilentRefresh() }
-                return false
-            }
+        var didAttemptRecovery = false
 
-            guard !studentId.isEmpty else {
-                statusMessage = "Не удалось определить ученика"
-                return false
-            }
+        // 1. Auto-discover student profile & class from /diary/api/user
+        let userOutcome = await syncUserProfile(allowSilentRefresh: allowSilentRefresh, didAttemptRecovery: &didAttemptRecovery)
+        switch userOutcome {
+        case .networkOrServerError:
+            statusMessage = "Нет связи с КИАСУО"
+            return false
+        case .authFailed:
+            return false
+        case .ok:
+            break
+        }
 
-            // 2. Auto-discover active study period (четверть / полугодие) from /diary/api/study_periods
-            await syncStudyPeriods()
+        guard !studentId.isEmpty else {
+            statusMessage = "Не удалось определить ученика"
+            return false
+        }
 
-            // 3. Fetch grades for active study period
-            if !periodId.isEmpty,
-               let marksURL = URL(string: "https://diaryapi.kiasuo.ru/diary/api/lesson_marks/\(periodId)?id=\(studentId)") {
-                let (marksData, marksResp) = try await URLSession.shared.data(for: makeRequest(url: marksURL))
-                if let http = marksResp as? HTTPURLResponse {
-                    if http.statusCode == 401 || http.statusCode == 403 {
-                        authExpired = true
-                        statusMessage = "Обновляем сессию..."
-                        if allowSilentRefresh { triggerSilentRefresh() }
-                        return false
-                    }
-                    if (200...299).contains(http.statusCode),
-                       let dto = try? JSONDecoder().decode(KiasuoLessonMarksResponseDTO.self, from: marksData) {
-                        let parsed = Self.parseLessonMarks(dto)
-                        let hadExisting = !grades.isEmpty
-                        let existingByUid = Dictionary(uniqueKeysWithValues: grades.map { ($0.uid, $0) })
-                        var newlyDetected: [GradeItem] = []
+        // 2. Auto-discover active study period (четверть / полугодие)
+        await syncStudyPeriods(allowSilentRefresh: allowSilentRefresh, didAttemptRecovery: &didAttemptRecovery)
 
-                        let merged: [GradeItem] = parsed.map { item in
-                            if let old = existingByUid[item.uid] {
-                                var copy = item
-                                copy.isNew = old.isNew
-                                return copy
-                            } else {
-                                var copy = item
-                                copy.isNew = hadExisting
-                                if hadExisting { newlyDetected.append(copy) }
-                                return copy
-                            }
+        // 3. Fetch grades for active study period
+        if !periodId.isEmpty,
+           let marksURL = URL(string: "https://diaryapi.kiasuo.ru/diary/api/lesson_marks/\(periodId)?id=\(studentId)") {
+            let outcome = await authenticatedGET(
+                url: marksURL,
+                allowSilentRefresh: allowSilentRefresh,
+                didAttemptRecovery: &didAttemptRecovery
+            )
+            switch outcome {
+            case .success(let marksData, _, _):
+                if let dto = try? JSONDecoder().decode(KiasuoLessonMarksResponseDTO.self, from: marksData) {
+                    let parsed = KiasuoGradeParser.parseLessonMarks(dto)
+                    let hadExisting = !grades.isEmpty
+                    let existingByUid = Dictionary(uniqueKeysWithValues: grades.map { ($0.uid, $0) })
+                    var newlyDetected: [GradeItem] = []
+
+                    let merged: [GradeItem] = parsed.map { item in
+                        if let old = existingByUid[item.uid] {
+                            var copy = item
+                            copy.isNew = old.isNew
+                            return copy
+                        } else {
+                            var copy = item
+                            copy.isNew = hadExisting
+                            if hadExisting { newlyDetected.append(copy) }
+                            return copy
                         }
+                    }
 
-                        grades = merged
-                        rebuildSubjects()
-                        persistGrades()
+                    grades = merged
+                    rebuildSubjects()
+                    persistGrades()
+                    defaults.set(Date(), forKey: KiasuoAuthConfig.lastGradeCheckKey)
 
-                        if notifyNew && !newlyDetected.isEmpty {
-                            for item in newlyDetected.prefix(5) {
-                                let note = item.comment.isEmpty ? "" : " (\(item.comment))"
-                                sendLocalNotification(
-                                    title: "Новая оценка: \(item.value) · \(item.subject)",
-                                    body: "\(item.shortDate)\(note)"
-                                )
-                            }
+                    if notifyNew && !newlyDetected.isEmpty {
+                        for item in newlyDetected.prefix(5) {
+                            KiasuoSessionClient.shared.sendNewGradeNotification(
+                                subject: item.subject,
+                                value: item.value,
+                                shortDate: item.shortDate,
+                                comment: item.comment
+                            )
                         }
                     }
                 }
+            case .serverError, .networkError:
+                statusMessage = "Нет связи с КИАСУО"
+                return false
+            case .authFailure:
+                return false
             }
-
-            // 4. Fetch real schedule + real homeworks for current & next week
-            await syncScheduleAndHomeworks()
-
-            // 5. Fetch saved final grade classes (if configured/captured)
-            await syncFinalClasses()
-
-            authExpired = false
-            lastSyncAt = Date()
-            defaults.set(lastSyncAt, forKey: lastSyncKey)
-            statusMessage = "Синхронизировано · \(displayClass) (\(grades.count) оц.)"
-            return true
-        } catch {
-            statusMessage = "Ошибка сети: \(error.localizedDescription)"
-            return false
-        }
-    }
-
-    private func syncUserProfile() async -> Bool {
-        guard let url = URL(string: "https://diaryapi.kiasuo.ru/diary/api/user") else { return false }
-        guard let (data, resp) = try? await URLSession.shared.data(for: makeRequest(url: url)),
-              let http = resp as? HTTPURLResponse else {
-            return false
-        }
-        if http.statusCode == 401 || http.statusCode == 403 {
-            authExpired = true
-            statusMessage = "Сессия истекла — обнови вход"
-            return false
-        }
-        guard (200...299).contains(http.statusCode),
-              let dto = try? JSONDecoder().decode(KiasuoUserResponseDTO.self, from: data) else {
-            return false
         }
 
-        let mapped = (dto.children ?? []).map { ch in
-            let name = [ch.last_name, ch.first_name].compactMap { $0 }.joined(separator: " ")
-            return StudentProfile(
-                id: String(ch.id),
-                fullName: name.isEmpty ? (dto.username ?? "Ученик") : name,
-                schoolClass: (ch.school_class ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
-                schoolName: ch.school?.short_name ?? ch.school?.name ?? ""
-            )
-        }
-        if !mapped.isEmpty {
-            profiles = mapped
-            let chosen = mapped.first(where: { $0.id == studentId }) ?? mapped[0]
-            studentId = chosen.id
-            studentName = chosen.fullName
-            schoolClass = chosen.schoolClass
-            schoolName = chosen.schoolName
-            persistProfile()
-        }
+        // 4. Fetch real schedule + real homeworks for current & next week
+        await syncScheduleAndHomeworks(allowSilentRefresh: allowSilentRefresh, didAttemptRecovery: &didAttemptRecovery)
+
+        // 5. Fetch saved final grade classes (if configured/captured)
+        await syncFinalClasses(allowSilentRefresh: allowSilentRefresh, didAttemptRecovery: &didAttemptRecovery)
+
+        authExpired = false
+        lastSyncAt = Date()
+        defaults.set(lastSyncAt, forKey: lastSyncKey)
+        diagnostics = KiasuoSessionClient.shared.loadDiagnostics()
+        statusMessage = "Синхронизировано · \(displayClass) (\(grades.count) оц.)"
+
+        updateLiveActivityIfRunning()
+        reloadWidgets()
         return true
     }
 
-    private func syncStudyPeriods() async {
+    private enum ProfileSyncResult {
+        case ok
+        case authFailed
+        case networkOrServerError
+    }
+
+    private func syncUserProfile(allowSilentRefresh: Bool, didAttemptRecovery: inout Bool) async -> ProfileSyncResult {
+        guard let url = URL(string: "https://diaryapi.kiasuo.ru/diary/api/user") else { return .networkOrServerError }
+        let outcome = await authenticatedGET(
+            url: url,
+            allowSilentRefresh: allowSilentRefresh,
+            didAttemptRecovery: &didAttemptRecovery
+        )
+        switch outcome {
+        case .success(let data, _, _):
+            guard let dto = try? JSONDecoder().decode(KiasuoUserResponseDTO.self, from: data) else {
+                return .networkOrServerError
+            }
+            let mapped = (dto.children ?? []).map { ch in
+                let name = [ch.last_name, ch.first_name].compactMap { $0 }.joined(separator: " ")
+                return StudentProfile(
+                    id: String(ch.id),
+                    fullName: name.isEmpty ? (dto.username ?? "Ученик") : name,
+                    schoolClass: (ch.school_class ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                    schoolName: ch.school?.short_name ?? ch.school?.name ?? ""
+                )
+            }
+            if !mapped.isEmpty {
+                profiles = mapped
+                let chosen = mapped.first(where: { $0.id == studentId }) ?? mapped[0]
+                studentId = chosen.id
+                studentName = chosen.fullName
+                schoolClass = chosen.schoolClass
+                schoolName = chosen.schoolName
+                persistProfile()
+            }
+            return .ok
+
+        case .authFailure:
+            return .authFailed
+
+        case .serverError, .networkError:
+            return .networkOrServerError
+        }
+    }
+
+    private func syncStudyPeriods(allowSilentRefresh: Bool, didAttemptRecovery: inout Bool) async {
         guard let url = URL(string: "https://diaryapi.kiasuo.ru/diary/api/study_periods?id=\(studentId)") else { return }
-        guard let (data, resp) = try? await URLSession.shared.data(for: makeRequest(url: url)),
-              let http = resp as? HTTPURLResponse,
-              (200...299).contains(http.statusCode),
+        let outcome = await authenticatedGET(
+            url: url,
+            allowSilentRefresh: allowSilentRefresh,
+            didAttemptRecovery: &didAttemptRecovery
+        )
+        guard case .success(let data, _, _) = outcome,
               let arr = try? JSONDecoder().decode([KiasuoStudyPeriodDTO].self, from: data) else {
             return
         }
@@ -705,7 +960,6 @@ final class KiasuoStore: ObservableObject {
         guard !mapped.isEmpty else { return }
         studyPeriods = mapped
 
-        // Keep user's selected period if it belongs to this student, otherwise auto-pick active date period
         if !mapped.contains(where: { $0.id == periodId }) {
             let df = DateFormatter()
             df.dateFormat = "yyyy-MM-dd"
@@ -723,7 +977,7 @@ final class KiasuoStore: ObservableObject {
         persistPeriods()
     }
 
-    private func syncScheduleAndHomeworks() async {
+    private func syncScheduleAndHomeworks(allowSilentRefresh: Bool, didAttemptRecovery: inout Bool) async {
         let cal = Calendar(identifier: .iso8601)
         let now = Date()
         let curWeek = cal.component(.weekOfYear, from: now)
@@ -747,14 +1001,16 @@ final class KiasuoStore: ObservableObject {
             guard let url = URL(string: "https://diaryapi.kiasuo.ru/diary/api/schedule?id=\(studentId)&week=\(wk)&year=\(yr)") else {
                 continue
             }
-            guard let (data, resp) = try? await URLSession.shared.data(for: makeRequest(url: url)),
-                  let http = resp as? HTTPURLResponse,
-                  (200...299).contains(http.statusCode),
+            let outcome = await authenticatedGET(
+                url: url,
+                allowSilentRefresh: allowSilentRefresh,
+                didAttemptRecovery: &didAttemptRecovery
+            )
+            guard case .success(let data, _, _) = outcome,
                   let schedDto = try? JSONDecoder().decode(KiasuoScheduleResponseDTO.self, from: data) else {
                 continue
             }
 
-            // Use current week's schedule (or next week if current week is empty e.g. holidays)
             let useForSchedule = (wIdx == 0) || builtDays.isEmpty
             var hwSubjectMap: [Int: String] = [:]
 
@@ -821,7 +1077,6 @@ final class KiasuoStore: ObservableObject {
                 let sorted = list.sorted { $0.num < $1.num }
                 let short30 = sorted.first.map { $0.num == 1 && BellPreset.isShort30FirstLesson($0.subject) } ?? false
                 let timed: [ScheduleLesson] = sorted.map { l in
-                    // Re-apply smart 30m first-lesson shift when KIASUO didn't supply explicit start/end
                     let (defS, defE) = bellPreset.slot(for: l.num, firstLessonShort30: short30)
                     let (plainS, plainE) = bellPreset.slot(for: l.num, firstLessonShort30: false)
                     let useSmart = (l.start == plainS && l.end == plainE)
@@ -860,13 +1115,12 @@ final class KiasuoStore: ObservableObject {
     private func fetchAndClassifyFinalClass(sourceId: String) async {
         guard !studentId.isEmpty,
               let url = URL(string: "https://diaryapi.kiasuo.ru/diary/api/student_marks/\(sourceId)?id=\(studentId)") else { return }
-        guard let (data, resp) = try? await URLSession.shared.data(for: makeRequest(url: url)),
-              let http = resp as? HTTPURLResponse,
-              (200...299).contains(http.statusCode),
+        var dummy = false
+        let outcome = await authenticatedGET(url: url, allowSilentRefresh: false, didAttemptRecovery: &dummy)
+        guard case .success(let data, _, _) = outcome,
               let dto = try? JSONDecoder().decode(KiasuoStudentMarksResponseDTO.self, from: data) else { return }
 
         let (rows, avg) = Self.parseFinalDTO(dto)
-        // Heuristic: if it has annual ("4") marks -> previous completed year (10th), else current year (11th)
         let hasAnnual = rows.contains { ($0.marks["4"] ?? "").isEmpty == false }
         let key = hasAnnual ? "10" : "11"
         let label = hasAnnual ? "10 кл." : (schoolClass.isEmpty ? "11 кл." : schoolClass)
@@ -883,7 +1137,7 @@ final class KiasuoStore: ObservableObject {
         statusMessage = "Итоговые (\(label)) загружены!"
     }
 
-    private func syncFinalClasses() async {
+    private func syncFinalClasses(allowSilentRefresh: Bool, didAttemptRecovery: inout Bool) async {
         let targets: [(String, String, String)] = [
             ("10", "10 кл.", class10Id),
             ("11", schoolClass.isEmpty ? "11 кл." : schoolClass, class11Id),
@@ -895,9 +1149,12 @@ final class KiasuoStore: ObservableObject {
                   let url = URL(string: "https://diaryapi.kiasuo.ru/diary/api/student_marks/\(trimmed)?id=\(studentId)") else {
                 continue
             }
-            guard let (data, resp) = try? await URLSession.shared.data(for: makeRequest(url: url)),
-                  let http = resp as? HTTPURLResponse,
-                  (200...299).contains(http.statusCode),
+            let outcome = await authenticatedGET(
+                url: url,
+                allowSilentRefresh: allowSilentRefresh,
+                didAttemptRecovery: &didAttemptRecovery
+            )
+            guard case .success(let data, _, _) = outcome,
                   let dto = try? JSONDecoder().decode(KiasuoStudentMarksResponseDTO.self, from: data) else {
                 continue
             }
@@ -917,7 +1174,7 @@ final class KiasuoStore: ObservableObject {
             let subj = (item.subject ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !subj.isEmpty else { continue }
             rows.append(FinalSubjectRow(subject: subj, marks: item.marks))
-            if let y = item.marks["6"] ?? item.marks["4"], let num = Self.normalizeNumeric(y) {
+            if let y = item.marks["6"] ?? item.marks["4"], let num = KiasuoGradeParser.normalizeNumeric(y) {
                 annualNums.append(num)
             }
         }
@@ -983,73 +1240,6 @@ final class KiasuoStore: ObservableObject {
         return upcoming.isEmpty ? Array(homeworks.prefix(8)) : upcoming
     }
 
-    // MARK: - Parser
-
-    private static func normalizeNumeric(_ s: String) -> Double? {
-        let clean = s.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
-        if let exact = Double(clean), (1.0...5.0).contains(exact) { return exact }
-        if clean.hasPrefix("5") { return 5 }
-        if clean.hasPrefix("4") { return 4 }
-        if clean.hasPrefix("3") { return 3 }
-        if clean.hasPrefix("2") { return 2 }
-        return nil
-    }
-
-    private static func sha256Short(_ str: String) -> String {
-        let digest = SHA256.hash(data: Data(str.utf8))
-        return digest.prefix(12).map { String(format: "%02x", $0) }.joined()
-    }
-
-    private static func parseLessonMarks(_ dto: KiasuoLessonMarksResponseDTO) -> [GradeItem] {
-        var result: [GradeItem] = []
-        var seen: [String: Int] = [:]
-
-        for lesson in dto.lessons ?? [] {
-            let subj = (lesson.subject ?? "Предмет").trimmingCharacters(in: .whitespacesAndNewlines)
-            let lid = lesson.id.map { String($0) } ?? ""
-            for slot in lesson.slots ?? [] {
-                guard let rawVal = slot.mark?.value?.trimmingCharacters(in: .whitespacesAndNewlines), !rawVal.isEmpty else {
-                    continue
-                }
-                let weightStr = (slot.mark?.weight ?? "1.0").replacingOccurrences(of: ",", with: ".")
-                let weight = Double(weightStr) ?? 1.0
-                let dateVal = String((slot.lesson_date ?? "").prefix(10))
-                let updatedAt = (slot.updated_at ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-
-                var parts: [String] = []
-                if let t = slot.text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
-                    parts.append(t)
-                } else if let st = slot.short_text?.trimmingCharacters(in: .whitespacesAndNewlines), !st.isEmpty {
-                    parts.append(st)
-                }
-                if let r = slot.remark?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty {
-                    parts.append(r)
-                }
-                if abs(weight - 1.0) > 1e-6 {
-                    parts.append(String(format: "вес %g", weight))
-                }
-
-                let baseKey = "kiasuo_lm|\(lid)|\(subj)|\(dateVal)|\(rawVal)|\(updatedAt.isEmpty ? (slot.short_text ?? "") : updatedAt)"
-                let occ = seen[baseKey, default: 0]
-                seen[baseKey] = occ + 1
-                let uid = sha256Short("\(baseKey)#\(occ)")
-
-                result.append(GradeItem(
-                    uid: uid,
-                    subject: subj,
-                    value: rawVal,
-                    numericValue: normalizeNumeric(rawVal),
-                    weight: weight,
-                    dateStr: dateVal,
-                    comment: parts.joined(separator: " · "),
-                    updatedAt: updatedAt,
-                    isNew: false
-                ))
-            }
-        }
-        return result
-    }
-
     // MARK: - Dynamic Island Live Activity
 
     func syncLiveActivityRunningFlag() {
@@ -1073,52 +1263,27 @@ final class KiasuoStore: ObservableObject {
                 }
                 self.isLiveActivityRunning = false
                 self.statusMessage = "Dynamic Island остановлен"
+                self.reloadWidgets()
             }
             return
         }
 
         let status = ScheduleEngine.liveStatus(at: now, days: effectiveDays(relativeTo: now), className: displayClass)
-        guard let lesson = status.activityLesson,
-              let startD = status.intervalStart,
-              let endD = status.intervalEnd else {
+        guard let built = LessonActivityAttributes.ContentState.from(status: status) else {
             statusMessage = "Сейчас нет активного урока или перемены"
             return
         }
 
-        let mode: String
-        let numLabel: String
-        switch status.phase {
-        case .active:
-            mode = "active"
-            numLabel = lesson.isConsultation ? "КОНС" : "\(lesson.num) УР"
-        case .breakTime:
-            mode = "break"
-            numLabel = "ПЕРЕМ"
-        default:
-            mode = "before"
-            numLabel = "1 УР"
-        }
-
-        let state = LessonActivityAttributes.ContentState(
-            mode: mode,
-            lessonNumLabel: numLabel,
-            subject: lesson.subject,
-            shortSubject: lesson.short,
-            room: lesson.room,
-            teacher: lesson.teacher,
-            startDate: startD,
-            endDate: endD,
-            nextSubject: status.activityNextSubject
-        )
         let attrs = LessonActivityAttributes(className: displayClass)
         do {
             _ = try Activity.request(
                 attributes: attrs,
-                content: ActivityContent(state: state, staleDate: endD),
+                content: ActivityContent(state: built.state, staleDate: built.staleDate),
                 pushType: nil
             )
             isLiveActivityRunning = true
-            statusMessage = "Dynamic Island запущен для: \(lesson.short)"
+            statusMessage = "Dynamic Island запущен для: \(built.state.shortSubject)"
+            reloadWidgets()
         } catch {
             statusMessage = "Не удалось запустить Островок: \(error.localizedDescription)"
         }
@@ -1134,9 +1299,7 @@ final class KiasuoStore: ObservableObject {
             return
         }
         let status = ScheduleEngine.liveStatus(at: now, days: effectiveDays(relativeTo: now), className: displayClass)
-        guard let lesson = status.activityLesson,
-              let startD = status.intervalStart,
-              let endD = status.intervalEnd else {
+        guard let built = LessonActivityAttributes.ContentState.from(status: status) else {
             Task {
                 for act in activities {
                     let finalContent = ActivityContent(state: act.content.state, staleDate: nil)
@@ -1147,24 +1310,10 @@ final class KiasuoStore: ObservableObject {
             return
         }
 
-        let mode = status.phase == .active ? "active" : (status.phase == .breakTime ? "break" : "before")
-        let numLabel = status.phase == .active
-            ? (lesson.isConsultation ? "КОНС" : "\(lesson.num) УР")
-            : (status.phase == .breakTime ? "ПЕРЕМ" : "1 УР")
-        let state = LessonActivityAttributes.ContentState(
-            mode: mode,
-            lessonNumLabel: numLabel,
-            subject: lesson.subject,
-            shortSubject: lesson.short,
-            room: lesson.room,
-            teacher: lesson.teacher,
-            startDate: startD,
-            endDate: endD,
-            nextSubject: status.activityNextSubject
-        )
+        let content = ActivityContent(state: built.state, staleDate: built.staleDate)
         Task {
             for act in activities {
-                await act.update(ActivityContent(state: state, staleDate: endD))
+                await act.update(content)
             }
         }
         #endif

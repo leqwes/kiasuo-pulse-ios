@@ -257,7 +257,7 @@ private struct HomeClockCard: View {
                         .foregroundColor(.white)
 
                     Button {
-                        if store.bearerToken.isEmpty || store.authExpired {
+                        if !store.hasStoredSession || store.authExpired {
                             store.loginSheetMode = .auth
                             store.showLoginSheet = true
                         } else {
@@ -265,9 +265,9 @@ private struct HomeClockCard: View {
                         }
                     } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: store.isSyncing ? "arrow.triangle.2.circlepath" : (store.bearerToken.isEmpty ? "person.badge.key" : "arrow.clockwise"))
+                            Image(systemName: store.isSyncing ? "arrow.triangle.2.circlepath" : (!store.hasStoredSession ? "person.badge.key" : "arrow.clockwise"))
                                 .font(.system(size: 10, weight: .semibold))
-                            Text(store.bearerToken.isEmpty ? "ВОЙТИ" : (store.isSyncing ? "СИНК..." : "СИНК"))
+                            Text(!store.hasStoredSession ? "ВОЙТИ" : (store.isSyncing ? "СИНК..." : "СИНК"))
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         }
                         .foregroundColor(.white)

@@ -60,7 +60,7 @@ struct SettingsSheetView: View {
 
                             HStack(spacing: 8) {
                                 Circle()
-                                    .fill(store.authExpired || store.bearerToken.isEmpty ? PulseTheme.red : (store.isSilentRefreshing ? PulseTheme.amber : PulseTheme.emerald))
+                                    .fill(store.authExpired || !store.hasStoredSession ? PulseTheme.red : (store.isSilentRefreshing ? PulseTheme.amber : PulseTheme.emerald))
                                     .frame(width: 8, height: 8)
                                 Text(store.tokenStatusText)
                                     .font(.system(size: 13, weight: .medium))
@@ -89,7 +89,7 @@ struct SettingsSheetView: View {
 
                             HStack(spacing: 10) {
                                 Button {
-                                    Task { await store.syncAll(notifyNew: true) }
+                                    Task { await store.syncAll(notifyNew: true, allowSilentRefresh: true) }
                                 } label: {
                                     Text(store.isSyncing ? "СИНК..." : "СИНХРОНИЗИРОВАТЬ")
                                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
@@ -115,7 +115,7 @@ struct SettingsSheetView: View {
                                 }
                             }
 
-                            if !store.bearerToken.isEmpty {
+                            if store.hasStoredSession {
                                 Button {
                                     store.signOut()
                                 } label: {
@@ -132,6 +132,9 @@ struct SettingsSheetView: View {
                                     .font(.system(size: 11, design: .monospaced))
                                     .foregroundColor(.white.opacity(0.78))
                             }
+
+                            // Compact Session & Error Diagnostics (Key Names Only — NEVER Values)
+                            sessionDiagnosticsBox
                         }
                         .padding(16)
                         .liquidGlass(cornerRadius: 24)
@@ -217,12 +220,12 @@ struct SettingsSheetView: View {
 
                         #if ENABLE_LIVE_ACTIVITY
                         VStack(alignment: .leading, spacing: 10) {
-                            Label("DYNAMIC ISLAND", systemImage: "platter.filled.top.iphone")
+                            Label("DYNAMIC ISLAND И КОМАНДЫ", systemImage: "platter.filled.top.iphone")
                                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                 .tracking(1.4)
                                 .foregroundColor(.white.opacity(0.75))
 
-                            Text("Показывает текущий урок и живой обратный отсчёт до звонка в островке и на экране блокировки.")
+                            Text("Показывает текущий урок и автоматически переходит в перемену на звонке. Доступно действие «Обновить островок КИАСУО» в приложении «Команды» для автоматизации по времени.")
                                 .font(.system(size: 12))
                                 .foregroundColor(.white.opacity(0.6))
 
@@ -321,6 +324,58 @@ struct SettingsSheetView: View {
             manualPeriodId = store.periodId
             manualClass10Id = store.class10Id
             manualClass11Id = store.class11Id
+            store.reloadSharedCacheIfNewer()
         }
+    }
+
+    private var sessionDiagnosticsBox: some View {
+        let diag = store.diagnostics
+        let httpLabel = diag.lastHttpStatus.map { "HTTP \($0)" } ?? "—"
+        let domainLabel = diag.lastFinalDomain.isEmpty ? "—" : diag.lastFinalDomain
+        let cookieKeys = diag.cookieKeyNames.isEmpty ? "нет" : diag.cookieKeyNames.joined(separator: ", ")
+        let storageKeys = diag.storageKeyNames.isEmpty ? "нет" : diag.storageKeyNames.joined(separator: ", ")
+        let appGroupLabel = SharedAppGroup.groupIdentifier ?? "standard (fallback)"
+
+        return VStack(alignment: .leading, spacing: 5) {
+            Text("ДИАГНОСТИКА СЕССИИ")
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .tracking(1.1)
+                .foregroundColor(.white.opacity(0.45))
+
+            Text("Код: \(httpLabel) · Домен: \(domainLabel)")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundColor(.white.opacity(0.75))
+
+            if !diag.lastErrorDescription.isEmpty {
+                Text("Ошибка: \(diag.lastErrorDescription)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(PulseTheme.amber)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text("Куки (ключи): \(cookieKeys)")
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundColor(.white.opacity(0.55))
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("Storage (ключи): \(storageKeys)")
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundColor(.white.opacity(0.55))
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("App Group: \(appGroupLabel)")
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundColor(.white.opacity(0.42))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.white.opacity(0.04))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
+                )
+        )
     }
 }

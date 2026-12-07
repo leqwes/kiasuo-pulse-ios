@@ -44,7 +44,7 @@ struct GradesView: View {
                     }
                     Spacer()
                     Button {
-                        if store.bearerToken.isEmpty || store.authExpired {
+                        if !store.hasStoredSession || store.authExpired {
                             store.loginSheetMode = .auth
                             store.showLoginSheet = true
                         } else {

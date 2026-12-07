@@ -36,16 +36,29 @@ struct MainTabView: View {
         ZStack(alignment: .bottom) {
             PulseTheme.bg.ignoresSafeArea()
 
-            // Mount hidden 1x1 WebView ONLY while actively refreshing expired JWT, then immediately tear down
+            // Mount hidden offscreen 1x1 WKWebView (WKWebsiteDataStore.default()) ONLY during foreground 401/403 recovery
             if store.isSilentRefreshing {
                 KiasuoWebViewRepresentable(
-                    url: URL(string: "https://pwa.kiasuo.ru")!,
-                    reloadToken: store.silentRefreshTrigger
-                ) { type, value in
-                    if type == "token" && value != store.bearerToken {
-                        store.finishSilentRefresh(withNewToken: value)
+                    url: URL(string: "https://pwa.kiasuo.ru/")!,
+                    reloadToken: store.silentRefreshTrigger,
+                    isSilentMode: true,
+                    onCaptured: { type, value in
+                        if type == "refreshToken" {
+                            KiasuoSessionClient.shared.updateRefreshHint(refreshToken: value)
+                        } else if type == "refreshEndpoint" {
+                            KiasuoSessionClient.shared.updateRefreshHint(refreshEndpoint: value)
+                        }
+                    },
+                    onHarvested: { harvest in
+                        store.handleSilentWebHarvest(harvest)
+                    },
+                    onRedirectedToGosuslugi: { domain in
+                        store.handleSilentWebRedirectedToGosuslugi(domain: domain)
+                    },
+                    onNetworkError: { error in
+                        store.handleSilentWebNetworkError(error)
                     }
-                }
+                )
                 .frame(width: 1, height: 1)
                 .opacity(0.001)
                 .allowsHitTesting(false)
@@ -69,7 +82,7 @@ struct MainTabView: View {
                                 .foregroundColor(.white.opacity(0.75))
                                 .frame(width: 38, height: 38)
                                 .liquidGlass(cornerRadius: 19)
-                            if store.authExpired || store.bearerToken.isEmpty {
+                            if store.authExpired || !store.hasStoredSession {
                                 Circle()
                                     .fill(PulseTheme.red)
                                     .frame(width: 8, height: 8)
